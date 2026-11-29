@@ -1,10 +1,12 @@
 import crypto from "crypto";
 import "dotenv/config";
 import { connectRedis, redisClient } from "../../shared/redis/redisClient";
+import prisma from "../../api-service/dbclient";
 import { processJob } from "../processors/jobProcessor";
 import { metrics } from "../../shared/metrics/metrics";
 import {
   jobDuration,
+  queueWaitDuration,
   dbDuration,
   businessLogicDuration,
 } from "../../shared/metrics/prometheus";
@@ -92,6 +94,12 @@ async function shutdown(): Promise<void> {
   // Remove worker registration
   try {
     await removeWorker(workerId);
+  } catch {}
+
+  // Disconnect Redis and PostgreSQL database pools cleanly
+  try {
+    await prisma.$disconnect();
+    await redisClient.quit();
   } catch {}
 
   console.log(`✅ [Worker] Clean shutdown complete for ${workerId}.`);
@@ -222,6 +230,7 @@ export async function startWorker(): Promise<void> {
     let streamMessage: any = null;
     let endJobTimer: (() => void) | undefined;
     let lockHandle: LockHandle | null = null;
+    let currentExecutionToken: string | null = null;
 
     try {
       const queue = scheduler.nextQueue();
@@ -248,8 +257,14 @@ export async function startWorker(): Promise<void> {
       activeJobsCount++;
       const job = streamMessage.data;
       const totalStart = performance.now();
+      currentExecutionToken = `${workerId}:${crypto.randomUUID()}`;
+      const executionToken = currentExecutionToken;
 
-      console.log(`📥 Job received: ${job.id} (type: ${job.type}, priority: ${job.priority})`);
+      console.log(
+        `📥 Job received: ${job.id} (type: ${job.type}, priority: ${job.priority}${
+          job.traceId ? `, traceId: ${job.traceId}` : ""
+        })`,
+      );
 
       // ============================================================
       // STEP 1: CONDITIONAL DB TRANSITION TO PROCESSING
@@ -258,7 +273,7 @@ export async function startWorker(): Promise<void> {
       let claimedJob: any = null;
 
       try {
-        claimedJob = await JobStateService.transitionToProcessing(job.id, workerId);
+        claimedJob = await JobStateService.transitionToProcessing(job.id, executionToken);
       } finally {
         endDbProcessing();
       }
@@ -266,7 +281,7 @@ export async function startWorker(): Promise<void> {
       if (!claimedJob) {
         console.log(`⚡ Job ${job.id} already processed or claimed by another worker. Acknowledging.`);
         await RedisStreamQueue.acknowledgeAndClean(streamMessage.streamName, streamMessage.streamMessageId);
-        activeJobsCount--;
+        activeJobsCount = Math.max(0, activeJobsCount - 1);
         continue;
       }
 
@@ -276,14 +291,13 @@ export async function startWorker(): Promise<void> {
       // STEP 2: DISTRIBUTED LOCK WITH AUTOMATIC HEARTBEAT
       // ============================================================
       const lockKey = `lock:${job.id}`;
-      const uniqueToken = `${workerId}:${crypto.randomUUID()}`;
 
-      lockHandle = await DistributedLockManager.acquireLockWithHeartbeat(lockKey, 30, uniqueToken);
+      lockHandle = await DistributedLockManager.acquireLockWithHeartbeat(lockKey, 30, executionToken);
 
       if (!lockHandle.acquired) {
         console.warn(`🔒 Job already locked by another worker: ${job.id}. Reverting DB state.`);
-        await JobStateService.revertToQueued(job.id, workerId);
-        activeJobsCount--;
+        await JobStateService.revertToQueued(job.id, executionToken);
+        activeJobsCount = Math.max(0, activeJobsCount - 1);
         continue;
       }
 
@@ -295,13 +309,19 @@ export async function startWorker(): Promise<void> {
         console.log(`⚡ Skipping job (fast-path idempotency): ${job.id}`);
         await RedisStreamQueue.acknowledgeAndClean(streamMessage.streamName, streamMessage.streamMessageId);
         await lockHandle.release();
-        activeJobsCount--;
+        activeJobsCount = Math.max(0, activeJobsCount - 1);
         continue;
       }
 
       // ============================================================
       // STEP 4: EXECUTE BUSINESS LOGIC
       // ============================================================
+      if (job.createdAt) {
+        const waitSec = Math.max(0, (Date.now() - new Date(job.createdAt).getTime()) / 1000);
+        if (!Number.isNaN(waitSec)) {
+          queueWaitDuration.observe(waitSec);
+        }
+      }
       endJobTimer = jobDuration.startTimer();
       const processStart = performance.now();
       const endBusinessTimer = businessLogicDuration.startTimer();
@@ -318,10 +338,18 @@ export async function startWorker(): Promise<void> {
       // STEP 5: MARK COMPLETED IN DB & METRICS
       // ============================================================
       const endDbCompleted = dbDuration.startTimer({ operation: "update_completed" });
+      let completedSuccessfully = false;
       try {
-        await JobStateService.transitionToCompleted(job.id, workerId);
+        completedSuccessfully = await JobStateService.transitionToCompleted(job.id, executionToken);
       } finally {
         endDbCompleted();
+      }
+
+      if (!completedSuccessfully) {
+        console.warn(`⚠️ [Worker] Conditional completion failed for job ${job.id}: token mismatch or lease expired. Not acknowledging.`);
+        await lockHandle.release();
+        activeJobsCount = Math.max(0, activeJobsCount - 1);
+        continue;
       }
 
       try {
@@ -362,11 +390,12 @@ export async function startWorker(): Promise<void> {
 
           const nonRetryable = isNonRetryableError(error);
 
-          if (!nonRetryable && nextAttempts < maxRetries) {
+          if (!nonRetryable && nextAttempts <= maxRetries) {
             console.log(`🔁 Scheduling retry for job ${job.id}, attempt ${nextAttempts}/${maxRetries}`);
             await metrics.incrementRetry(job.type);
 
-            await JobStateService.transitionToRetry(job.id, workerId, error.message, nextAttempts);
+            const tokenToUse = currentExecutionToken || workerId;
+            await JobStateService.transitionToRetry(job.id, tokenToUse, error.message, nextAttempts);
 
             const delayMs = calculateBackoffDelay(nextAttempts);
 
@@ -387,7 +416,8 @@ export async function startWorker(): Promise<void> {
             console.log(`💀 Moving job to DLQ: ${job.id} (${nonRetryable ? "Non-retryable error" : "Max retries exceeded"})`);
             await metrics.incrementDLQ(job.type);
 
-            await JobStateService.transitionToDLQ(job.id, workerId, error.message, nextAttempts);
+            const tokenToUse = currentExecutionToken || workerId;
+            await JobStateService.transitionToDLQ(job.id, tokenToUse, error.message, nextAttempts);
           }
 
           // Acknowledge the failed/retried stream message so it does not stay in PEL

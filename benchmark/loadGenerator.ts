@@ -126,7 +126,7 @@ export async function generateLoad(): Promise<LoadGeneratorResult> {
   const headers = {
     "Content-Type": "application/json",
     "x-api-key": API_KEY,
-    "x-user-id": benchmarkUserId,
+    "x-tenant-id": benchmarkUserId,
   };
 
   for (const priority of priorities) {

@@ -33,29 +33,42 @@ export function authMiddleware(
 
   // 1. API Key Authentication
   if (apiKeyHeader) {
-    // If client supplied a custom tenant API key format "apiKey:<tenantId>:<userId>" or matches master API key
     if (apiKeyHeader === MASTER_API_KEY) {
-      // In development / testing or master API key mode, allow client to specify their tenant or default to system
-      const clientUserId = (req.headers["x-user-id"] as string) || (req.body?.userId as string) || "system-tenant";
+      // Master admin key: assigns admin role.
+      // In non-production, allow explicit tenant delegation via header only if needed for testing
+      const delegatedTenant = process.env.NODE_ENV !== "production" ? (req.headers["x-tenant-id"] as string)?.trim() : undefined;
+      const identity = delegatedTenant || "admin-system";
       req.user = {
-        userId: clientUserId.trim(),
-        tenantId: clientUserId.trim(),
+        userId: identity,
+        tenantId: identity,
         role: "admin",
       };
       return next();
     }
 
     if (apiKeyHeader.startsWith("tf_")) {
-      // Validated custom tenant key
+      // Custom tenant API key format: tf_<tenantId>_<key>
       const parts = apiKeyHeader.split("_");
-      const tenantId = parts[1] || "default-tenant";
-      req.user = {
-        userId: tenantId,
-        tenantId,
-        role: "user",
-      };
-      return next();
+      const tenantId = parts[1]?.trim();
+      if (tenantId && tenantId.length > 0) {
+        req.user = {
+          userId: tenantId,
+          tenantId,
+          role: "user",
+        };
+        return next();
+      }
     }
+
+    // Invalid API key provided
+    res.status(401).json({
+      success: false,
+      error: {
+        code: "UNAUTHORIZED",
+        message: "Invalid API key provided",
+      },
+    });
+    return;
   }
 
   // 2. JWT Bearer Token Authentication
@@ -95,13 +108,11 @@ export function authMiddleware(
     }
   }
 
-  // 3. Fallback for backwards compatibility in development/benchmark mode:
-  // If no auth provided in non-production, check for request userId with a dev warning
+  // 3. Fallback for backwards compatibility in non-production local development:
   if (process.env.NODE_ENV !== "production") {
-    const fallbackUserId = (req.body?.userId as string) || (req.headers["x-user-id"] as string) || "default-dev-user";
     req.user = {
-      userId: fallbackUserId.trim(),
-      tenantId: fallbackUserId.trim(),
+      userId: "default-dev-user",
+      tenantId: "default-dev-user",
       role: "dev",
     };
     return next();

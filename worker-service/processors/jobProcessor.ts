@@ -1,4 +1,5 @@
 import { NonRetryableError } from "../../shared/errors/jobErrors";
+import { getBreaker } from "../../shared/resilience/circuitBreaker";
 
 export interface JobPayload {
   to?: string;
@@ -18,18 +19,25 @@ export async function processJob(job: {
   }
 
   const payload = job.payload || {};
+  const breaker = getBreaker(job.type);
+
+  // Fast-fail to retry/DLQ if the circuit is open (downstream is unhealthy)
+  if (breaker.isOpen()) {
+    throw new Error(`Circuit open for ${job.type.toUpperCase()} — job will be retried later`);
+  }
 
   switch (job.type.toUpperCase()) {
     case "EMAIL":
-      await handleEmail(payload);
+    case "EMAIL_NOTIFICATION":
+      await breaker.execute(() => handleEmail(payload));
       break;
 
     case "IMAGE":
-      await handleImage(payload);
+      await breaker.execute(() => handleImage(payload));
       break;
 
     case "BENCHMARK":
-      await handleBenchmark(payload);
+      await breaker.execute(() => handleBenchmark(payload));
       break;
 
     default:
@@ -39,8 +47,9 @@ export async function processJob(job: {
 }
 
 async function handleEmail(payload: JobPayload): Promise<void> {
-  if (!payload.to || typeof payload.to !== "string") {
-    throw new NonRetryableError("Email job requires a valid 'to' recipient in payload");
+  const recipient = payload.to || payload.recipient;
+  if (!recipient || typeof recipient !== "string") {
+    throw new NonRetryableError("Email job requires a valid 'to' or 'recipient' string in payload");
   }
 
   // Simulated processing delay

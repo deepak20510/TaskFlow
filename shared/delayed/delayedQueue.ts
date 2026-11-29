@@ -1,6 +1,7 @@
 import { redisClient } from "../redis/redisClient";
 import { RedisStreamQueue } from "../redis/streamQueue";
 import { getPartitionedStream } from "../utils/partition";
+import { claimDelayedJobScript } from "../redis/luaScripts";
 
 const DELAYED_JOBS_KEY = "queue:delayed_jobs";
 
@@ -59,9 +60,15 @@ export class DelayedQueueManager {
 
     let dispatched = 0;
     for (const item of readyItems) {
-      // Atomic remove to prevent duplicate dispatch across workers
-      const removed = await redisClient.zRem(DELAYED_JOBS_KEY, item);
-      if (removed === 0) {
+      // Atomic lease: Claim the job for 60 seconds by extending score.
+      // If the worker crashes, the job will become eligible again after 60s.
+      const leaseScore = now + 60000;
+      const claimed = await redisClient.eval(claimDelayedJobScript, {
+        keys: [DELAYED_JOBS_KEY],
+        arguments: [item, now.toString(), leaseScore.toString()],
+      });
+
+      if (claimed !== 1) {
         continue;
       }
 
@@ -79,9 +86,13 @@ export class DelayedQueueManager {
           attempts: job.attempts,
         });
 
+        // Remove from delayed queue only after successful stream publication
+        await redisClient.zRem(DELAYED_JOBS_KEY, item);
         dispatched++;
       } catch (err) {
         console.error("[DelayedQueue] Error dispatching delayed job:", err);
+        // Reset score back to now so it can be retried immediately
+        await redisClient.zAdd(DELAYED_JOBS_KEY, { score: now, value: item });
       }
     }
 

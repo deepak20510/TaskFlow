@@ -184,10 +184,10 @@ npm run start:alert
 
 ### Authentication
 All job endpoints require authentication via either:
-- **Header**: `x-api-key: taskflow-dev-api-key`
+- **Header**: `x-api-key: taskflow-dev-api-key` (or tenant key `x-api-key: tf_<tenantId>_<secret>`)
 - **Header**: `Authorization: Bearer <jwt-token>`
 
-*(In development mode, `x-user-id` or request body `userId` can be passed as fallback).*
+*Tenant isolation is strictly enforced. The tenant identity is derived solely from verified token claims or the authenticated API key; unverified body fields such as `userId` cannot impersonate other tenants.*
 
 ### Endpoints
 
@@ -290,3 +290,22 @@ Outputs comprehensive statistics:
 - Latency percentiles: p50, p95, p99
 - Average queue wait time vs execution duration
 - Success, failure, and retry rates
+
+---
+
+## 9. Comprehensive Documentation
+
+Detailed architectural and operational documentation is available in the `docs/` directory:
+
+- [docs/architecture.md](docs/architecture.md): High-level system topology, partition routing, and component trade-offs.
+- [docs/job-lifecycle.md](docs/job-lifecycle.md): State transitions (`QUEUED`, `PROCESSING`, `COMPLETED`, `DLQ`), conditional updates, and lease tokens.
+- [docs/reliability-and-recovery.md](docs/reliability-and-recovery.md): Transactional outbox pattern, stream consumer groups, `XAUTOCLAIM`, and dead-worker recovery.
+- [docs/benchmark-results.md](docs/benchmark-results.md): Standardized benchmark methodology, percentiles, and verified measurements.
+
+---
+
+## 10. Known Limitations & Future Work
+
+1. **Static 12 Partitions**: The current partition layout consists of 4 fixed partitions across 3 priority tiers. Dynamic resharding (consistent hashing ring) is planned for future multi-cluster scaling.
+2. **Single-Region Redis**: Redis Streams provide sub-millisecond latencies; multi-region active-active deployments would require external cross-region replication or consensus coordination.
+3. **Queue Compaction**: Terminal jobs remain in PostgreSQL for inspection; automated archiving to cold storage (e.g. S3 parquet) is planned for high-volume historical data.

@@ -1,11 +1,14 @@
 import express, { Request, Response, NextFunction } from "express";
 import dotenv from "dotenv";
+import crypto from "crypto";
 import jobRouter from "./routes/job.routes";
 import metricsRouter from "./routes/metrics.routes";
 import { connectRedis, redisClient } from "../shared/redis/redisClient";
+import { authMiddleware } from "./middleware/auth.middleware";
 import { rateLimitMiddleware } from "./middleware/rateLimitMiddleware";
 import { backPressureMiddleware } from "./middleware/backPressure.middleware";
 import { OutboxPublisher } from "../shared/outbox/outboxPublisher";
+import { getActiveWorkers } from "../shared/cluster/workerRegistry";
 import prisma from "./dbclient";
 
 dotenv.config();
@@ -18,6 +21,14 @@ app.use(
     limit: "10mb",
   }),
 );
+
+// Request ID middleware for end-to-end tracing
+app.use((req: Request, res: Response, next: NextFunction) => {
+  const reqId = (req.headers["x-request-id"] as string) || crypto.randomUUID();
+  req.headers["x-request-id"] = reqId;
+  res.setHeader("X-Request-Id", reqId);
+  next();
+});
 
 // JSON syntax error handler
 app.use((err: any, req: Request, res: Response, next: NextFunction) => {
@@ -45,10 +56,23 @@ app.get("/health", async (req, res) => {
   try {
     await redisClient.ping();
     await prisma.$queryRaw`SELECT 1`;
+
+    const [queuedJobs, pendingOutbox, workers] = await Promise.all([
+      prisma.job.count({ where: { status: "QUEUED" } }),
+      prisma.outboxEvent.count({ where: { status: "PENDING" } }),
+      getActiveWorkers(),
+    ]);
+
+    const activeWorkerCount = workers.length;
+    const isDegraded = pendingOutbox > 100 || activeWorkerCount === 0;
+
     res.status(200).json({
-      status: "OK",
+      status: isDegraded ? "DEGRADED" : "OK",
       redis: "UP",
       database: "UP",
+      queueDepth: queuedJobs,
+      pendingOutbox,
+      activeWorkers: activeWorkerCount,
       timestamp: new Date().toISOString(),
     });
   } catch (err: any) {
@@ -59,9 +83,9 @@ app.get("/health", async (req, res) => {
   }
 });
 
-// Job management routes (supports both /jobs and /api/jobs)
-app.use("/jobs", rateLimitMiddleware, backPressureMiddleware, jobRouter);
-app.use("/api/jobs", rateLimitMiddleware, backPressureMiddleware, jobRouter);
+// Job management routes (supports both /jobs and /api/jobs, with auth -> rate limiting -> backpressure)
+app.use("/jobs", authMiddleware, rateLimitMiddleware, backPressureMiddleware, jobRouter);
+app.use("/api/jobs", authMiddleware, rateLimitMiddleware, backPressureMiddleware, jobRouter);
 
 // Prometheus & JSON metrics routes (supports both /metrics and /api/metrics)
 app.use("/metrics", metricsRouter);

@@ -1,7 +1,8 @@
 import "dotenv/config";
+import crypto from "crypto";
 import { connectRedis, redisClient } from "../shared/redis/redisClient";
 import prisma from "../api-service/dbclient";
-import { getAllStreams } from "../shared/utils/partition";
+import { getAllStreams, getPartitionedStream } from "../shared/utils/partition";
 import { RedisStreamQueue } from "../shared/redis/streamQueue";
 import { OutboxPublisher } from "../shared/outbox/outboxPublisher";
 import { DistributedLockManager } from "../shared/redis/lockManager";
@@ -97,12 +98,16 @@ export async function runRecoveryCycle(): Promise<void> {
 
       console.warn(`⚠️ [Recovery] Stuck job detected (dead worker): ${job.id}`);
 
-      // Atomically reset status to QUEUED and re-publish to Outbox
-      const streamName = `${job.priority.toLowerCase()}_priority_stream:${job.id.charCodeAt(0) % 4}`;
+      // Atomically reset status to QUEUED and re-publish to Outbox in the same transaction
+      const streamName = getPartitionedStream(job.priority.toLowerCase(), job.userId);
 
       await prisma.$transaction(async (tx) => {
-        await tx.job.update({
-          where: { id: job.id },
+        const updated = await tx.job.updateMany({
+          where: {
+            id: job.id,
+            status: "PROCESSING",
+            workerId: job.workerId,
+          },
           data: {
             status: "QUEUED",
             errorMessage: "Recovered from dead worker",
@@ -111,8 +116,14 @@ export async function runRecoveryCycle(): Promise<void> {
           },
         });
 
+        if (updated.count === 0) {
+          // Lost race to another worker or already completed
+          return;
+        }
+
         await tx.outboxEvent.create({
           data: {
+            id: crypto.randomUUID(),
             jobId: job.id,
             streamName,
             payload: {

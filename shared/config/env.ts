@@ -20,8 +20,17 @@ export interface TaskFlowConfig {
 }
 
 export function getConfig(): TaskFlowConfig {
+  const isProduction = process.env.NODE_ENV === "production";
   const databaseUrl = process.env.DATABASE_URL;
-  if (!databaseUrl) {
+
+  if (isProduction) {
+    if (!databaseUrl) {
+      throw new Error("[Config] Fatal: DATABASE_URL must be defined in production.");
+    }
+    if (!process.env.JWT_SECRET) {
+      throw new Error("[Config] Fatal: JWT_SECRET must be defined in production. Using fallback development secret is disallowed.");
+    }
+  } else if (!databaseUrl) {
     console.warn("⚠️ [Config] DATABASE_URL is not set. Database operations will fail unless configured.");
   }
 

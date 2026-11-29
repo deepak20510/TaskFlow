@@ -34,8 +34,8 @@ export async function createJob(req: Request, res: Response) {
     }
 
     const validData = parseResult.data;
-    // Derive verified user identity from authenticated request context
-    const verifiedUserId = req.user?.userId || req.body.userId || "anonymous";
+    // Derive verified user identity from authenticated context (never trust unverified request body)
+    const verifiedUserId = req.user?.userId || "anonymous";
     const jobId = uuidv4();
     const outboxId = uuidv4();
     const streamName = getPartitionedStream(validData.priority, verifiedUserId);
@@ -49,36 +49,40 @@ export async function createJob(req: Request, res: Response) {
       maxRetries: validData.maxRetries,
       attempts: 0,
       createdAt: new Date().toISOString(),
+      traceId: (req.headers["x-request-id"] as string) || undefined,
     };
 
     /**
      * TRANSACTIONAL OUTBOX:
      * Save Job entity and OutboxEvent atomically within PostgreSQL transaction
      */
-    await prisma.$transaction(async (tx) => {
-      await tx.job.create({
-        data: {
-          id: jobId,
-          type: validData.type,
-          userId: verifiedUserId,
-          payload: validData.payload as any,
-          priority: PRIORITY_DB_MAP[validData.priority],
-          status: "QUEUED",
-          attempts: 0,
-          maxRetries: validData.maxRetries,
-        },
-      });
+    await prisma.$transaction(
+      async (tx) => {
+        await tx.job.create({
+          data: {
+            id: jobId,
+            type: validData.type,
+            userId: verifiedUserId,
+            payload: validData.payload as any,
+            priority: PRIORITY_DB_MAP[validData.priority],
+            status: "QUEUED",
+            attempts: 0,
+            maxRetries: validData.maxRetries,
+          },
+        });
 
-      await tx.outboxEvent.create({
-        data: {
-          id: outboxId,
-          jobId,
-          streamName,
-          payload: jobPayload as any,
-          status: "PENDING",
-        },
-      });
-    });
+        await tx.outboxEvent.create({
+          data: {
+            id: outboxId,
+            jobId,
+            streamName,
+            payload: jobPayload as any,
+            status: "PENDING",
+          },
+        });
+      },
+      { maxWait: 10000, timeout: 20000 },
+    );
 
     // Attempt immediate publication; non-blocking fallback to background outbox scanner
     void OutboxPublisher.publishEventImmediately(outboxId);
@@ -121,7 +125,9 @@ export async function createBatchJobs(req: Request, res: Response) {
     }
 
     const { jobs } = parseResult.data;
-    const verifiedUserId = req.user?.userId || req.body.userId || "anonymous";
+    // Derive verified user identity from authenticated context (never trust unverified request body)
+    const verifiedUserId = req.user?.userId || "anonymous";
+    const traceId = (req.headers["x-request-id"] as string) || undefined;
 
     const preparedJobs = jobs.map((job) => {
       const jobId = uuidv4();
@@ -141,6 +147,7 @@ export async function createBatchJobs(req: Request, res: Response) {
           maxRetries: job.maxRetries,
           attempts: 0,
           createdAt: new Date().toISOString(),
+          traceId,
         },
       };
     });
@@ -148,35 +155,36 @@ export async function createBatchJobs(req: Request, res: Response) {
     /**
      * Atomic batch transaction inserting all jobs and outbox events
      */
-    await prisma.$transaction(async (tx) => {
-      await tx.job.createMany({
-        data: preparedJobs.map(({ data }) => ({
-          id: data.id,
-          type: data.type,
-          userId: verifiedUserId,
-          payload: data.payload as any,
-          priority: PRIORITY_DB_MAP[data.priority as JobPriorityInput],
-          status: "QUEUED",
-          attempts: 0,
-          maxRetries: data.maxRetries,
-        })),
-      });
+    await prisma.$transaction(
+      async (tx) => {
+        await tx.job.createMany({
+          data: preparedJobs.map(({ data }) => ({
+            id: data.id,
+            type: data.type,
+            userId: verifiedUserId,
+            payload: data.payload as any,
+            priority: PRIORITY_DB_MAP[data.priority as JobPriorityInput],
+            status: "QUEUED",
+            attempts: 0,
+            maxRetries: data.maxRetries,
+          })),
+        });
 
-      await tx.outboxEvent.createMany({
-        data: preparedJobs.map(({ outboxId, jobId, streamName, data }) => ({
-          id: outboxId,
-          jobId,
-          streamName,
-          payload: data as any,
-          status: "PENDING",
-        })),
-      });
-    });
+        await tx.outboxEvent.createMany({
+          data: preparedJobs.map(({ outboxId, jobId, streamName, data }) => ({
+            id: outboxId,
+            jobId,
+            streamName,
+            payload: data as any,
+            status: "PENDING",
+          })),
+        });
+      },
+      { maxWait: 10000, timeout: 30000 },
+    );
 
-    // Trigger immediate async publication for the batch
-    for (const { outboxId } of preparedJobs) {
-      void OutboxPublisher.publishEventImmediately(outboxId);
-    }
+    // Trigger immediate async batch publication without saturating the DB pool
+    void OutboxPublisher.publishPendingEvents();
 
     return res.status(201).json({
       success: true,
@@ -284,44 +292,29 @@ export async function listJobs(req: Request, res: Response) {
 export async function replayDLQJob(req: Request, res: Response) {
   try {
     const id = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
-    const replayedJob = await JobStateService.replayDLQJob(id);
+    const verifiedUserId = req.user?.userId;
+    const isAdmin = req.user?.role === "admin";
 
-    if (!replayedJob) {
-      return res.status(400).json({
+    // Atomically transition from DLQ to QUEUED and generate outbox event in the same transaction
+    const replayed = await JobStateService.replayDLQJob(id, verifiedUserId, isAdmin);
+
+    if (!replayed) {
+      return res.status(404).json({
         success: false,
         error: {
           code: "CANNOT_REPLAY",
-          message: "Job is not in DLQ state or does not exist",
+          message: "Job is not in DLQ state, does not exist, or you lack access permission",
         },
       });
     }
 
-    // Insert an Outbox event to dispatch the replayed job
-    const streamName = getPartitionedStream(replayedJob.priority.toLowerCase(), replayedJob.userId);
-    const outboxEvent = await prisma.outboxEvent.create({
-      data: {
-        jobId: replayedJob.id,
-        streamName,
-        payload: {
-          id: replayedJob.id,
-          userId: replayedJob.userId,
-          type: replayedJob.type,
-          priority: replayedJob.priority.toLowerCase(),
-          payload: replayedJob.payload,
-          maxRetries: replayedJob.maxRetries,
-          attempts: 0,
-          createdAt: new Date().toISOString(),
-        },
-        status: "PENDING",
-      },
-    });
-
-    void OutboxPublisher.publishEventImmediately(outboxEvent.id);
+    // Immediately trigger outbox publication (safe async dispatch)
+    void OutboxPublisher.publishEventImmediately(replayed.outboxId);
 
     return res.status(200).json({
       success: true,
       message: "Job successfully replayed and queued for execution",
-      data: replayedJob,
+      data: replayed.job,
     });
   } catch (error: any) {
     console.error("[JobController] replayDLQJob error:", error);

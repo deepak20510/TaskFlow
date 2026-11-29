@@ -39,47 +39,70 @@ export class OutboxPublisher {
 
       processed = pendingEvents.length;
 
-      for (const event of pendingEvents) {
-        try {
-          const payload = typeof event.payload === "string" ? JSON.parse(event.payload) : event.payload;
+      // Fan-out Redis XADD calls concurrently (capped at 10 in-flight at once)
+      const CONCURRENCY = 10;
+      const results: { event: typeof pendingEvents[0]; error?: any }[] = [];
 
-          await RedisStreamQueue.publishJob(event.streamName, {
-            id: event.jobId,
-            userId: payload.userId,
-            type: payload.type,
-            payload: payload.payload,
-            priority: payload.priority,
-            maxRetries: payload.maxRetries,
-            attempts: payload.attempts,
-            fencingToken: payload.fencingToken,
-            createdAt: payload.createdAt,
-          });
+      for (let i = 0; i < pendingEvents.length; i += CONCURRENCY) {
+        const batch = pendingEvents.slice(i, i + CONCURRENCY);
+        const settled = await Promise.allSettled(
+          batch.map(async (event) => {
+            const payload = typeof event.payload === "string" ? JSON.parse(event.payload) : event.payload;
+            await RedisStreamQueue.publishJob(event.streamName, {
+              id: event.jobId,
+              outboxEventId: event.id,
+              userId: payload.userId,
+              type: payload.type,
+              payload: payload.payload,
+              priority: payload.priority,
+              maxRetries: payload.maxRetries,
+              attempts: payload.attempts,
+              fencingToken: payload.fencingToken,
+              createdAt: payload.createdAt,
+              traceId: payload.traceId,
+            });
+            return event;
+          }),
+        );
 
-          await prisma.outboxEvent.update({
-            where: { id: event.id },
-            data: {
-              status: "PUBLISHED",
-              publishedAt: new Date(),
-              lastError: null,
-            },
-          });
-
-          succeeded++;
-        } catch (err: any) {
-          failed++;
-          console.error(`[OutboxPublisher] Failed to publish event ${event.id} (job ${event.jobId}):`, err.message);
-
-          const nextAttempts = event.attempts + 1;
-          await prisma.outboxEvent.update({
-            where: { id: event.id },
-            data: {
-              attempts: nextAttempts,
-              lastError: err.message,
-              status: nextAttempts >= this.MAX_ATTEMPTS ? "FAILED" : "PENDING",
-            },
-          });
+        for (let j = 0; j < settled.length; j++) {
+          const outcome = settled[j];
+          if (outcome.status === "fulfilled") {
+            results.push({ event: batch[j] });
+          } else {
+            results.push({ event: batch[j], error: outcome.reason });
+          }
         }
       }
+
+      // Persist outcomes in a single follow-up pass
+      await Promise.allSettled(
+        results.map(async ({ event, error }) => {
+          if (!error) {
+            await prisma.outboxEvent.update({
+              where: { id: event.id },
+              data: {
+                status: "PUBLISHED",
+                publishedAt: new Date(),
+                lastError: null,
+              },
+            });
+            succeeded++;
+          } else {
+            failed++;
+            console.error(`[OutboxPublisher] Failed to publish event ${event.id} (job ${event.jobId}):`, error.message);
+            const nextAttempts = event.attempts + 1;
+            await prisma.outboxEvent.update({
+              where: { id: event.id },
+              data: {
+                attempts: nextAttempts,
+                lastError: error.message,
+                status: nextAttempts >= this.MAX_ATTEMPTS ? "FAILED" : "PENDING",
+              },
+            });
+          }
+        }),
+      );
     } finally {
       await lock.release();
     }
@@ -93,6 +116,16 @@ export class OutboxPublisher {
    */
   static async publishEventImmediately(eventId: string): Promise<boolean> {
     try {
+      // Atomically claim the pending event to avoid race condition with background daemon
+      const claimed = await prisma.outboxEvent.updateMany({
+        where: { id: eventId, status: "PENDING" },
+        data: { attempts: { increment: 1 } },
+      });
+
+      if (claimed.count === 0) {
+        return true;
+      }
+
       const event = await prisma.outboxEvent.findUnique({
         where: { id: eventId },
       });
@@ -105,6 +138,7 @@ export class OutboxPublisher {
 
       await RedisStreamQueue.publishJob(event.streamName, {
         id: event.jobId,
+        outboxEventId: event.id,
         userId: payload.userId,
         type: payload.type,
         payload: payload.payload,
@@ -113,6 +147,7 @@ export class OutboxPublisher {
         attempts: payload.attempts,
         fencingToken: payload.fencingToken,
         createdAt: payload.createdAt,
+        traceId: payload.traceId,
       });
 
       await prisma.outboxEvent.update({
